@@ -13,8 +13,11 @@ const budgets = [
     // in handleConversationEvent that update the message cache).
     // Bumped 79K -> 80K for 0.0.72 channel updates. The 0.0.71 baseline
     // was already 79.40K; updateChannel adds ~180 bytes minified.
+    // Bumped 80K -> 81K for 0.0.73 live-connection recovery (ticket timeout,
+    // per-attempt check, retry on a failed ticket, stable-connection backoff:
+    // ~450 bytes minified in WebSocketTransport, which every bundle includes).
     file: 'support-widget.global.js',
-    limit: 80_000,
+    limit: 81_000,
     label: 'Widget IIFE',
   },
   {
@@ -24,8 +27,10 @@ const budgets = [
     // gains staging + reconciliation + failure + retry + dismiss
     // methods ~2K minified; widget doesn't import them but the embed
     // IIFE includes the full ChatClient surface).
+    // Bumped 30K -> 31K for 0.0.73 live-connection recovery (same
+    // WebSocketTransport change as the widget, ~250 bytes in this bundle).
     file: 'chat.embed.global.js',
-    limit: 30_000,
+    limit: 31_000,
     label: 'Embed IIFE',
   },
   {

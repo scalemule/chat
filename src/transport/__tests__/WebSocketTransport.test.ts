@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { WebSocketTransport, WS_STABLE_AFTER_MS } from '../WebSocketTransport';
+import { WebSocketTransport, WS_STABLE_AFTER_MS, WS_TICKET_TIMEOUT_MS } from '../WebSocketTransport';
 
 class FakeSocket {
   static all: FakeSocket[] = [];
@@ -30,9 +30,12 @@ class FakeSocket {
 
 const last = <T,>(list: T[]): T => list[list.length - 1];
 
-let tickets: Array<() => Promise<Response>>;
+let tickets: Array<(init?: RequestInit) => Promise<Response>>;
 const ticketOk = () => Promise.resolve(new Response(JSON.stringify({ ticket: 't-ü-🚗', expires_in: 30 }), { status: 200 }));
 const ticketRefused = () => Promise.resolve(new Response('{}', { status: 502 }));
+const ticketUnauthorized = () => Promise.resolve(new Response('{}', { status: 401 }));
+const ticketHangs = (init?: RequestInit) =>
+  new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('aborted'))));
 
 function transport() {
   return new WebSocketTransport({ baseUrl: 'https://app.example/api/auth/client', wsUrl: 'https://api.example', reconnect: { baseDelay: 1000, maxDelay: 30_000 } });
@@ -43,7 +46,7 @@ beforeEach(() => {
   FakeSocket.all = [];
   tickets = [];
   vi.stubGlobal('WebSocket', FakeSocket);
-  vi.stubGlobal('fetch', vi.fn(() => (tickets.shift() ?? ticketOk)()));
+  vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => (tickets.shift() ?? ticketOk)(init)));
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -107,5 +110,61 @@ describe('WebSocketTransport', () => {
     expect(FakeSocket.all[0].closed).toBe(true);
     await vi.advanceTimersByTimeAsync(120_000);
     expect(FakeSocket.all).toHaveLength(1);
+  });
+
+  it('opens one socket when disconnect() and connect() both run during one ticket request', async () => {
+    const releases: Array<(r: Response) => void> = [];
+    const slow = () => new Promise<Response>((resolve) => releases.push(resolve));
+    tickets.push(slow, slow);
+    const t = transport();
+    const first = t.connect();
+    t.disconnect();
+    const second = t.connect();
+    releases.forEach((release, i) => release(new Response(JSON.stringify({ ticket: `t${i}` }), { status: 200 })));
+    await Promise.all([first, second]);
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(FakeSocket.all[0].url).toContain('ticket=t1');
+    t.disconnect();
+  });
+
+  it('counts a ticket request that never answers as failed after the timeout, and asks again', async () => {
+    tickets.push(ticketHangs);
+    const t = transport();
+    const pending = t.connect();
+    expect(t.getStatus()).toBe('connecting');
+    await vi.advanceTimersByTimeAsync(WS_TICKET_TIMEOUT_MS + 10);
+    await pending;
+    expect(t.getStatus()).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(FakeSocket.all).toHaveLength(1);
+    t.disconnect();
+  });
+
+  it('leaves no retry behind when connect() runs while reconnecting and then disconnect()', async () => {
+    tickets.push(ticketRefused, ticketRefused);
+    const t = transport();
+    await t.connect();
+    expect(t.getStatus()).toBe('reconnecting');
+    await t.connect(); // a host asking again while a retry is scheduled
+    t.disconnect();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(FakeSocket.all).toHaveLength(0);
+    expect(t.getStatus()).toBe('disconnected');
+  });
+
+  it('stops after a 401 ticket (not signed in) and reports the status', async () => {
+    tickets.push(ticketUnauthorized);
+    const t = transport();
+    const errors: Array<{ message: string; status?: number }> = [];
+    t.on('error', (e) => errors.push(e));
+    await t.connect();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(t.getStatus()).toBe('disconnected');
+    expect(errors).toEqual([{ message: 'Failed to obtain WS ticket', status: 401 }]);
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    // The host connecting again (after signing in) works.
+    await t.connect();
+    expect(FakeSocket.all).toHaveLength(1);
+    t.disconnect();
   });
 });

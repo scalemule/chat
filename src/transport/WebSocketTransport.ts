@@ -9,6 +9,10 @@ import {
 
 /** A connection counts as healthy, and the retry delay starts over, once it has stayed open this long. */
 export const WS_STABLE_AFTER_MS = 5_000;
+/** A ticket request that has not answered in this long counts as failed (and is retried). */
+export const WS_TICKET_TIMEOUT_MS = 10_000;
+
+type TicketResult = { ticket: string } | { ticket: null; status?: number };
 
 interface WsEventMap {
   status: ConnectionStatus;
@@ -18,7 +22,8 @@ interface WsEventMap {
   'presence:join': { channel: string; user: PresenceMember };
   'presence:leave': { channel: string; userId: string };
   'presence:update': { channel: string; userId: string; status: string; userData?: unknown };
-  error: { message: string };
+  /** `status`: the ticket endpoint's HTTP status, when a ticket was refused. */
+  error: { message: string; status?: number };
 }
 
 export interface WebSocketTransportConfig {
@@ -48,6 +53,8 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
   private ticketUrl: string;
   private wsBaseUrl: string;
   private stableTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Counts connect() and disconnect() calls; a ticket that returns for an older one is dropped. */
+  private connectSeq = 0;
 
   constructor(config: WebSocketTransportConfig) {
     super();
@@ -69,17 +76,27 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
 
   async connect(): Promise<void> {
     if (this.status === 'connected' || this.status === 'connecting') return;
+    // A retry already scheduled is replaced by this attempt.
+    this.clearReconnectTimer();
+    const seq = ++this.connectSeq;
     this.setStatus('connecting');
 
     try {
       // Step 1: Exchange API key + JWT for a short-lived WS ticket
-      const ticket = await this.obtainTicket();
-      // disconnect() ran while the ticket was on its way: open nothing.
-      if (this.getStatus() !== 'connecting') return;
+      const result = await this.obtainTicket();
+      // disconnect() (and perhaps another connect()) ran while the ticket was on its way: open nothing.
+      if (seq !== this.connectSeq) return;
+      const ticket = result.ticket;
       if (!ticket) {
-        // A refused or failed ticket (a deploy, a network drop, a session renewed in another tab)
-        // is asked for again with the usual backoff, instead of ending live delivery for good.
-        this.emit('error', { message: 'Failed to obtain WS ticket' });
+        const status = 'status' in result ? result.status : undefined;
+        this.emit('error', { message: 'Failed to obtain WS ticket', ...(status ? { status } : {}) });
+        if (status === 401 || status === 403) {
+          // Not signed in, or not allowed: asking again cannot help until the host connects again.
+          this.setStatus('disconnected');
+          return;
+        }
+        // A temporary failure (a deploy, a network drop, a timeout) is asked for again with the usual
+        // backoff, instead of ending live delivery for good.
         this.scheduleReconnect();
         return;
       }
@@ -117,19 +134,18 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
         // onclose will fire after onerror
       };
     } catch {
+      if (seq !== this.connectSeq) return;
       this.setStatus('disconnected');
       this.scheduleReconnect();
     }
   }
 
   disconnect(): void {
+    this.connectSeq++;
     this.setStatus('disconnected');
     this.stopHeartbeat();
     this.clearStableTimer();
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.clearReconnectTimer();
     if (this.ws) {
       this.ws.onclose = null;
       this.ws.close();
@@ -174,7 +190,7 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
     }
   }
 
-  private async obtainTicket(): Promise<string | null> {
+  private async obtainTicket(): Promise<TicketResult> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
@@ -188,16 +204,22 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
       }
     }
 
+    const controller = typeof AbortController === 'undefined' ? null : new AbortController();
+    const timeout = controller ? setTimeout(() => controller.abort(), WS_TICKET_TIMEOUT_MS) : null;
     try {
       const response = await fetch(this.ticketUrl, {
         method: 'POST',
         headers,
+        ...(controller ? { signal: controller.signal } : {}),
       });
-      if (!response.ok) return null;
+      if (!response.ok) return { ticket: null, status: response.status };
       const json = await response.json();
-      return json.ticket ?? json.data?.ticket ?? null;
+      const ticket = json.ticket ?? json.data?.ticket ?? null;
+      return typeof ticket === 'string' && ticket ? { ticket } : { ticket: null };
     } catch {
-      return null;
+      return { ticket: null };
+    } finally {
+      if (timeout) clearTimeout(timeout);
     }
   }
 
@@ -276,6 +298,13 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
     }
   }
 
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
   private clearStableTimer(): void {
     if (this.stableTimer) {
       clearTimeout(this.stableTimer);
@@ -292,12 +321,14 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
     this.setStatus('reconnecting');
     this.emit('reconnecting', { attempt: this.reconnectAttempt + 1 });
 
-    const delay = Math.min(
-      this.baseDelay * Math.pow(2, this.reconnectAttempt) + Math.random() * this.baseDelay * 0.3,
-      this.maxDelay,
-    );
+    // Jitter after the cap (50-100% of the capped delay), so tabs that all lost their connection at
+    // once do not all ask for a ticket at the same moment every 30 seconds.
+    const capped = Math.min(this.baseDelay * Math.pow(2, this.reconnectAttempt), this.maxDelay);
+    const delay = capped * (0.5 + Math.random() * 0.5);
 
+    this.clearReconnectTimer();
     this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
       this.reconnectAttempt++;
       this.connect();
     }, delay);
