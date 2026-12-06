@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.0.73 — 2026-12-06
+
+**Fixed: the live connection recovers on its own.**
+
+- **A refused or failed ticket is asked for again.** It follows the usual backoff (1 s, doubling, up to 30 s). Before, one failed ticket at a reconnect (a deploy, a network drop, a session renewed in another tab) ended live delivery for that page until it was reloaded.
+- **`disconnect()` / `destroy()` while a ticket is on its way opens nothing.** Before, the socket opened when the ticket came back, kept pinging, and reconnected with fresh tickets until the page unloaded. Leaving a conversation during the ticket round trip, or React's development double mount, did this.
+- **The retry delay starts over only after a connection has stayed open for 5 s** (`WS_STABLE_AFTER_MS`). The gateway accepts a socket before it reaches realtime and closes it if that fails. Before, each open reset the delay, so a realtime outage made every tab retry about once a second.
+- The first tests of the WebSocket transport are added, with fake sockets and timers.
+
+**Back-compat:** no API changes. After a failed ticket, `status` is now `reconnecting` instead of `disconnected`, and `reconnecting` events fire as for any other retry.
+
 ## 0.0.72 — 2026-08-23
 
 **Added: named-channel editing.**

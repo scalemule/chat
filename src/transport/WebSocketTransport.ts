@@ -7,6 +7,9 @@ import {
   DEFAULT_WS_RECONNECT_MAX_RETRIES,
 } from '../constants';
 
+/** A connection counts as healthy, and the retry delay starts over, once it has stayed open this long. */
+export const WS_STABLE_AFTER_MS = 5_000;
+
 interface WsEventMap {
   status: ConnectionStatus;
   reconnecting: { attempt: number };
@@ -44,6 +47,7 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
   private maxDelay: number;
   private ticketUrl: string;
   private wsBaseUrl: string;
+  private stableTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(config: WebSocketTransportConfig) {
     super();
@@ -70,9 +74,13 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
     try {
       // Step 1: Exchange API key + JWT for a short-lived WS ticket
       const ticket = await this.obtainTicket();
+      // disconnect() ran while the ticket was on its way: open nothing.
+      if (this.getStatus() !== 'connecting') return;
       if (!ticket) {
-        this.setStatus('disconnected');
+        // A refused or failed ticket (a deploy, a network drop, a session renewed in another tab)
+        // is asked for again with the usual backoff, instead of ending live delivery for good.
         this.emit('error', { message: 'Failed to obtain WS ticket' });
+        this.scheduleReconnect();
         return;
       }
 
@@ -82,9 +90,15 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
 
       this.ws.onopen = () => {
         this.setStatus('connected');
-        this.reconnectAttempt = 0;
         this.startHeartbeat();
         this.resubscribeAll();
+        // The gateway accepts the socket before it reaches realtime and closes it if that fails, so
+        // the retry delay starts over only once the connection has stayed open for a while.
+        this.clearStableTimer();
+        this.stableTimer = setTimeout(() => {
+          this.stableTimer = null;
+          this.reconnectAttempt = 0;
+        }, WS_STABLE_AFTER_MS);
       };
 
       this.ws.onmessage = (event) => {
@@ -93,6 +107,7 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
 
       this.ws.onclose = () => {
         this.stopHeartbeat();
+        this.clearStableTimer();
         if (this.status !== 'disconnected') {
           this.scheduleReconnect();
         }
@@ -110,6 +125,7 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
   disconnect(): void {
     this.setStatus('disconnected');
     this.stopHeartbeat();
+    this.clearStableTimer();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -257,6 +273,13 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+  }
+
+  private clearStableTimer(): void {
+    if (this.stableTimer) {
+      clearTimeout(this.stableTimer);
+      this.stableTimer = null;
     }
   }
 
