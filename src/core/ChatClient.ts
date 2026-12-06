@@ -159,8 +159,8 @@ export class ChatClient extends EventEmitter<ChatEventMap> {
       this.emit('presence:update', { userId, conversationId, status, userData });
     });
 
-    this.ws.on('error', ({ message }) => {
-      this.emit('error', { code: 'ws_error', message });
+    this.ws.on('error', ({ message, status }) => {
+      this.emit('error', { code: 'ws_error', message, ...(status ? { status } : {}) });
     });
   }
 

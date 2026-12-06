@@ -103,9 +103,12 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
 
       // Step 2: Open WebSocket with ticket
       const wsUrl = `${this.wsBaseUrl}?ticket=${encodeURIComponent(ticket)}`;
-      this.ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(wsUrl);
+      this.ws = ws;
 
-      this.ws.onopen = () => {
+      // Each handler acts only for the current socket: a replaced one can do nothing.
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
         this.setStatus('connected');
         this.startHeartbeat();
         this.resubscribeAll();
@@ -118,11 +121,13 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
         }, WS_STABLE_AFTER_MS);
       };
 
-      this.ws.onmessage = (event) => {
+      ws.onmessage = (event) => {
+        if (this.ws !== ws) return;
         this.handleMessage(event.data as string);
       };
 
-      this.ws.onclose = () => {
+      ws.onclose = () => {
+        if (this.ws !== ws) return;
         this.stopHeartbeat();
         this.clearStableTimer();
         if (this.status !== 'disconnected') {
@@ -130,12 +135,11 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
         }
       };
 
-      this.ws.onerror = () => {
+      ws.onerror = () => {
         // onclose will fire after onerror
       };
     } catch {
       if (seq !== this.connectSeq) return;
-      this.setStatus('disconnected');
       this.scheduleReconnect();
     }
   }
@@ -191,27 +195,38 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
   }
 
   private async obtainTicket(): Promise<TicketResult> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (this.config.apiKey) {
-      headers['x-api-key'] = this.config.apiKey;
-    }
-    if (this.config.getToken) {
-      const token = await this.config.getToken();
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-      }
-    }
-
+    // One deadline for the whole request, a token refresh by getToken() included.
     const controller = typeof AbortController === 'undefined' ? null : new AbortController();
-    const timeout = controller ? setTimeout(() => controller.abort(), WS_TICKET_TIMEOUT_MS) : null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const expired = new Promise<'expired'>((resolve) => {
+      timer = setTimeout(() => {
+        controller?.abort();
+        resolve('expired');
+      }, WS_TICKET_TIMEOUT_MS);
+    });
     try {
-      const response = await fetch(this.ticketUrl, {
-        method: 'POST',
-        headers,
-        ...(controller ? { signal: controller.signal } : {}),
-      });
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (this.config.apiKey) {
+        headers['x-api-key'] = this.config.apiKey;
+      }
+      if (this.config.getToken) {
+        const token = await Promise.race([this.config.getToken(), expired]);
+        if (token === 'expired') return { ticket: null };
+        if (token) {
+          headers['Authorization'] = `Bearer ${token}`;
+        }
+      }
+      const response = await Promise.race([
+        fetch(this.ticketUrl, {
+          method: 'POST',
+          headers,
+          ...(controller ? { signal: controller.signal } : {}),
+        }),
+        expired,
+      ]);
+      if (response === 'expired') return { ticket: null };
       if (!response.ok) return { ticket: null, status: response.status };
       const json = await response.json();
       const ticket = json.ticket ?? json.data?.ticket ?? null;
@@ -219,7 +234,7 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
     } catch {
       return { ticket: null };
     } finally {
-      if (timeout) clearTimeout(timeout);
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -263,11 +278,20 @@ export class WebSocketTransport extends EventEmitter<WsEventMap> {
         case 'error':
           this.emit('error', { message: msg.message ?? 'Unknown error' });
           break;
-        case 'token_expiring':
-          // Token about to expire — re-obtain ticket and reconnect
+        case 'token_expiring': {
+          // Token about to expire: close this socket, then re-obtain a ticket and reconnect.
+          const old = this.ws;
+          this.ws = null;
+          if (old) {
+            old.onclose = null;
+            old.close();
+          }
+          this.stopHeartbeat();
+          this.clearStableTimer();
           this.reconnectAttempt = 0;
           this.scheduleReconnect();
           break;
+        }
       }
     } catch {
       // Non-JSON message, ignore

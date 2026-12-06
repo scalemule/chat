@@ -38,8 +38,10 @@ const budgets = [
     // other ChatClient bundles).
     // Bumped 51K -> 53K for 0.0.72 channel updates. The 0.0.71 baseline
     // was already 51.74K; updateChannel adds ~180 bytes minified.
+    // Bumped 53K -> 54K for 0.0.73 live-connection recovery (same
+    // WebSocketTransport change as the widget and embed bundles).
     file: 'chat.umd.global.js',
-    limit: 53_000,
+    limit: 54_000,
     label: 'UMD bundle',
   },
   {

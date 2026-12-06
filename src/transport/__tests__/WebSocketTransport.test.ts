@@ -167,4 +167,31 @@ describe('WebSocketTransport', () => {
     expect(FakeSocket.all).toHaveLength(1);
     t.disconnect();
   });
+
+  it('counts a getToken() that never answers against the same timeout', async () => {
+    const t = new WebSocketTransport({ baseUrl: 'https://app.example', getToken: () => new Promise<string | null>(() => {}) });
+    const pending = t.connect();
+    await vi.advanceTimersByTimeAsync(WS_TICKET_TIMEOUT_MS + 10);
+    await pending;
+    expect(t.getStatus()).toBe('reconnecting');
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+    t.disconnect();
+  });
+
+  it('closes the socket on token_expiring and reconnects once; the old socket can do nothing', async () => {
+    const t = transport();
+    await t.connect();
+    const old = FakeSocket.all[0];
+    old.open();
+    old.onmessage?.({ data: JSON.stringify({ type: 'token_expiring' }) });
+    expect(old.closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(FakeSocket.all).toHaveLength(2);
+    last(FakeSocket.all).open();
+    old.onclose?.(); // a late close of the replaced socket
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(t.getStatus()).toBe('connected');
+    t.disconnect();
+  });
 });

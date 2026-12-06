@@ -4,15 +4,16 @@
 
 **Fixed: the live connection recovers on its own.**
 
-- **A failed ticket is asked for again.** It follows the usual backoff (1 s, doubling, up to 30 s). A ticket request that has not answered in 10 s (`WS_TICKET_TIMEOUT_MS`) counts as failed. Before, one failed ticket at a reconnect (a deploy, a network drop) ended live delivery for that page until it was reloaded, and a hung request left it `connecting` for good.
-- **A 401 or 403 ticket stops, as before.** The status goes to `disconnected`, and the `error` event carries `status`, so a signed-out tab does not keep asking. The host calls `connect()` again after the person signs in.
+- **A failed ticket is asked for again.** It follows the usual backoff (1 s, doubling, up to 30 s). A ticket request (a `getToken()` refresh included) that has not answered in 10 s counts as failed. Before, one failed ticket at a reconnect (a deploy, a network drop) ended live delivery for that page until it was reloaded, and a hung request left it `connecting` for good.
+- **A 401 or 403 ticket stops, as before.** The status goes to `disconnected`, and `ChatClient`'s `error` event carries `status` (`{ code: 'ws_error', message, status }`), so a signed-out tab does not keep asking. The host calls `connect()` again after the person signs in.
 - **`disconnect()` / `destroy()` while a ticket is on its way opens nothing.** Each `connect()` has its own number, and a ticket that comes back for an older one is dropped. Before, the socket opened when the ticket came back, kept pinging, and reconnected with fresh tickets until the page unloaded. Leaving a conversation during the ticket round trip, or React's development double mount, did this. So did `disconnect()` followed by `connect()`, which opened two sockets.
 - **A scheduled retry is replaced, never added to.** `connect()` while reconnecting cancels the pending retry, so `disconnect()` always leaves none behind.
+- **A replaced socket can do nothing.** Each socket's handlers act only while it is the current one, and a `token_expiring` frame closes the socket before reconnecting.
 - **Retry jitter is applied after the 30 s cap (50-100% of the delay).** Tabs that lost their connection together no longer all ask for a ticket at the same moment.
-- **The retry delay starts over only after a connection has stayed open for 5 s** (`WS_STABLE_AFTER_MS`). The gateway accepts a socket before it reaches realtime and closes it if that fails. Before, each open reset the delay, so a realtime outage made every tab retry about once a second.
+- **The retry delay starts over only after a connection has stayed open for 5 s.** The gateway accepts a socket before it reaches realtime and closes it if that fails. Before, each open reset the delay, so a realtime outage made every tab retry about once a second.
 - The first tests of the WebSocket transport are added, with fake sockets and timers.
 
-**Back-compat:** no API changes. After a temporary ticket failure (5xx, network, timeout), `status` is now `reconnecting` instead of `disconnected`, and `reconnecting` events fire as for any other retry; the support widget shows "Realtime reconnecting…" rather than its polling notice, and keeps its 30 s poll. A host with a finite `reconnect.maxRetries` reaches `disconnected` sooner, because failed tickets and connections that drop within 5 s now count as attempts. The `error` event gains an optional `status`. Bundle budgets: widget 80K -> 81K, embed 30K -> 31K.
+**Back-compat:** no API changes. After a temporary ticket failure (5xx, network, timeout), `status` is now `reconnecting` instead of `disconnected`, and `reconnecting` events fire as for any other retry; the support widget shows "Realtime reconnecting…" rather than its polling notice, and keeps its 30 s poll. A host with a finite `reconnect.maxRetries` reaches `disconnected` sooner, because failed tickets and connections that drop within 5 s now count as attempts. The `error` event gains an optional `status`. Bundle budgets: widget 80K -> 81K, embed 30K -> 31K, UMD 53K -> 54K.
 
 ## 0.0.72 — 2026-08-23
 

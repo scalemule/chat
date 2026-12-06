@@ -275,7 +275,8 @@ export interface ChatEventMap {
   'channel:invitation:received': { invitation: ChannelInvitation };
   'channel:invitation:resolved': { invitationId: string; status: 'accepted' | 'rejected' };
   'status:changed': { status: 'active' | 'away' };
-  'error': { code: string; message: string };
+  /** `status`: the HTTP status of a refused live-connection ticket (401, 403, 5xx), when there was one. */
+  'error': { code: string; message: string; status?: number };
 }
 
 /**
