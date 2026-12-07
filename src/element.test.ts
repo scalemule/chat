@@ -75,7 +75,7 @@ const controllerInstances: Array<{
 }> = []
 
 vi.mock('./core/ChatClient', () => ({
-  ChatClient: vi.fn().mockImplementation(() => {
+  ChatClient: vi.fn().mockImplementation(function () {
     const instance = {
       on: vi.fn(() => () => {}),
       destroy: vi.fn(),
@@ -87,7 +87,7 @@ vi.mock('./core/ChatClient', () => ({
 }))
 
 vi.mock('./shared/ChatController', () => ({
-  ChatController: vi.fn().mockImplementation((_client: unknown, conversationId: string) => {
+  ChatController: vi.fn().mockImplementation(function (_client: unknown, conversationId: string) {
     let stateHandler: ((state: MockControllerState) => void) | null = null
 
     const emitState = (state: Partial<MockControllerState> = {}) => {
