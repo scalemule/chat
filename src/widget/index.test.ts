@@ -145,7 +145,7 @@ describe('support widget bootstrap', () => {
     })
 
     vi.doMock('../support', () => ({
-      SupportClient: vi.fn().mockImplementation(() => {
+      SupportClient: vi.fn().mockImplementation(function () {
         const listeners = new Map<string, Array<(payload?: unknown) => void>>()
         const conversationId = mockActiveConversation?.conversation_id ?? 'conv-live'
         const instance = {
@@ -198,7 +198,7 @@ describe('support widget bootstrap', () => {
     }))
 
     vi.doMock('../shared/ChatController', () => ({
-      ChatController: vi.fn().mockImplementation((_chat: unknown, conversationId: string) => {
+      ChatController: vi.fn().mockImplementation(function (_chat: unknown, conversationId: string) {
         let stateHandler: ((state: MockWidgetControllerState) => void) | null = null
 
         const emitState = (state: Partial<MockWidgetControllerState> = {}) => {
